@@ -1,17 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end parity: ``adapter.call_lm`` vs ``mlx_vlm.Model.__call__``.
 
+Covers both Qwen3-VL families, which share ``Qwen3VLMultimodalAdapter``:
+
+- ``dense`` — ``qwen3_vl``
+- ``moe``   — ``qwen3_vl_moe`` (same vision tower and deepstack contract;
+  the language model swaps its FFN for ``Qwen3VLMoESparseMoeBlock``)
+
+Both variants run the identical assertions, so the MoE family is covered
+without duplicating the harness.
+
 Marked ``slow`` — opt in with ``pytest -m slow`` (matches the existing
-real-model convention in ``tests/test_qwen35_smoke.py``).  Skips when
-the model is not pre-pulled into the HF cache; pre-pull locally with::
+real-model convention in ``tests/test_qwen35_smoke.py``).  Each variant
+skips independently when its checkpoint is not pre-pulled into the HF
+cache; pre-pull locally with::
 
     hf download mlx-community/Qwen3-VL-4B-Instruct-4bit
+    hf download mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit
 
-Override via ``QWEN3_VL_PARITY_MODEL`` env var.
+Override via ``QWEN3_VL_PARITY_MODEL`` / ``QWEN3_VL_MOE_PARITY_MODEL``.
+
+Only one checkpoint is resident at a time: MLX holds model buffers at
+process scope, so the loader evicts the previous model before loading the
+next (same discipline as ``tests/test_gemma4_golden.py``).
 """
 
 from __future__ import annotations
 
+import gc
 import os
 from typing import Any
 
@@ -29,9 +45,17 @@ from vllm_metal.multimodal import (
 )
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 
-MODEL_ID = os.environ.get(
+DENSE_MODEL_ID = os.environ.get(
     "QWEN3_VL_PARITY_MODEL", "mlx-community/Qwen3-VL-4B-Instruct-4bit"
 )
+MOE_MODEL_ID = os.environ.get(
+    "QWEN3_VL_MOE_PARITY_MODEL", "mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit"
+)
+
+PARITY_MODELS = [
+    pytest.param(DENSE_MODEL_ID, id="dense"),
+    pytest.param(MOE_MODEL_ID, id="moe"),
+]
 
 
 def _model_in_cache(model_id: str) -> bool:
@@ -51,18 +75,26 @@ def _model_in_cache(model_id: str) -> bool:
     return False
 
 
-if not _model_in_cache(MODEL_ID):
-    pytest.skip(
-        f"{MODEL_ID} not in HF cache; pre-pull with `hf download {MODEL_ID}`",
-        allow_module_level=True,
-    )
+_LOADED: dict[str, tuple] = {}
 
 
-@pytest.fixture(scope="module")
-def loaded():
+def _load(model_id: str) -> tuple:
+    """Load one checkpoint, evicting any previously loaded one first.
+
+    MLX model buffers live at process scope, so holding the 4B dense and the
+    30B-A3B MoE checkpoint simultaneously wastes ~17 GB for no reason. Keep
+    at most one resident.
+    """
+    if model_id in _LOADED:
+        return _LOADED[model_id]
+
+    _LOADED.clear()
+    gc.collect()
+
     from mlx_vlm import load
 
-    model, processor = load(MODEL_ID)
+    model, processor = load(model_id)
+    _LOADED[model_id] = (model, processor)
     return model, processor
 
 
@@ -158,15 +190,21 @@ def _adapter_logits(model, input_ids, pixel_values, image_grid_thw) -> mx.array:
 
 
 @pytest.mark.slow
-def test_call_lm_logits_match_reference(loaded):
-    model, processor = loaded
+@pytest.mark.parametrize("model_id", PARITY_MODELS)
+def test_call_lm_logits_match_reference(model_id: str):
+    if not _model_in_cache(model_id):
+        pytest.skip(
+            f"{model_id} not in HF cache; pre-pull with `hf download {model_id}`"
+        )
+
+    model, processor = _load(model_id)
     input_ids, pixel_values, image_grid_thw = _build_image_inputs(model, processor)
 
     ref = _reference_logits(model, input_ids, pixel_values, image_grid_thw)
     got = _adapter_logits(model, input_ids, pixel_values, image_grid_thw)
 
     assert got.shape == ref.shape, (
-        f"adapter logits shape {got.shape} differs from reference {ref.shape}"
+        f"{model_id}: adapter logits shape {got.shape} differs from reference {ref.shape}"
     )
 
     diff = mx.abs(got - ref)
@@ -179,11 +217,11 @@ def test_call_lm_logits_match_reference(loaded):
     got_argmax = int(mx.argmax(got[0, -1]).item())
 
     assert got_argmax == ref_argmax, (
-        f"next-token argmax mismatch: adapter={got_argmax} ref={ref_argmax} "
+        f"{model_id}: next-token argmax mismatch: adapter={got_argmax} ref={ref_argmax} "
         f"(abs_max={abs_max:.4g}, rel_max={rel_max:.4g})"
     )
 
     # Logits parity: 4-bit quant + accumulation order leaves ~1e-2 absolute noise.
     assert abs_max < 5e-2, (
-        f"logits abs_max {abs_max:.4g} exceeds 5e-2 (rel_max={rel_max:.4g})"
+        f"{model_id}: logits abs_max {abs_max:.4g} exceeds 5e-2 (rel_max={rel_max:.4g})"
     )

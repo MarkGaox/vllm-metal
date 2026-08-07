@@ -118,6 +118,20 @@ class TestShouldForceTextBackbone:
         result = adapter.should_force_text_backbone(hf_config)
         assert result is True
 
+    def test_mlx_quant_qwen3_vl_moe_skips_auto_override(self) -> None:
+        # mlx-community Qwen3-VL-MoE conversions carry the same top-level
+        # `quantization` dict as the dense ones; Qwen3VLMoeForConditionalGeneration
+        # is not a Qwen3.5/3.6 text wrapper, so it must keep the native path.
+        hf_config = SimpleNamespace(
+            model_type="qwen3_vl_moe",
+            architectures=["Qwen3VLMoeForConditionalGeneration"],
+            quantization={"group_size": 64, "bits": 4, "mode": "affine"},
+            vision_config=SimpleNamespace(spatial_merge_size=2),
+        )
+        adapter = DefaultModelAdapter()
+        result = adapter.should_force_text_backbone(hf_config)
+        assert result is False
+
     def test_multimodal_native_mode_disables_mlx_quant_override(
         self, monkeypatch
     ) -> None:
@@ -557,6 +571,39 @@ class TestBuildMultimodalAdapter:
         hf_config = SimpleNamespace(
             model_type="custom",
             architectures=["Qwen3VLForConditionalGeneration"],
+        )
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Qwen3VLMultimodalAdapter)
+
+    def test_builds_qwen3_vl_adapter_for_moe_model_type(self) -> None:
+        language_model = _Qwen35LanguageModelStub()
+        model = SimpleNamespace(
+            config=SimpleNamespace(
+                vision_config=SimpleNamespace(spatial_merge_size=2),
+            ),
+            vision_tower=object(),
+            language_model=language_model,
+        )
+        hf_config = SimpleNamespace(model_type="qwen3_vl_moe")
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Qwen3VLMultimodalAdapter)
+        assert adapter.text_model() is language_model
+
+    def test_builds_qwen3_vl_adapter_for_moe_architecture(self) -> None:
+        model = SimpleNamespace(
+            config=SimpleNamespace(
+                vision_config=SimpleNamespace(spatial_merge_size=2),
+            ),
+            vision_tower=object(),
+            language_model=_Qwen35LanguageModelStub(),
+        )
+        hf_config = SimpleNamespace(
+            model_type="custom",
+            architectures=["Qwen3VLMoeForConditionalGeneration"],
         )
 
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
